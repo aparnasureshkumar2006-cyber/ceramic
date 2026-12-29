@@ -10,6 +10,433 @@ const viewport = {
 
 const MAX_DPR = 2;
 
+// Offscreen kiln chamber cache (rebuilt only on resize/DPR change)
+const kilnCache = document.createElement('canvas');
+const kilnCtx = kilnCache.getContext('2d');
+let kilnCacheWidth = 0;
+let kilnCacheHeight = 0;
+let kilnCacheDpr = 0;
+
+function createRng(seed) {
+  let s = seed >>> 0;
+  return function next() {
+    s += 0x6d2b79f5;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function getKilnFrameMetrics(width, height) {
+  const sideWall = clamp(Math.floor(width * 0.068), 22, 86);
+  const topWall = clamp(Math.floor(height * 0.11), 36, 94);
+  const shelfHeight = clamp(Math.floor(height * 0.105), 42, 82);
+  const shelfY = height - shelfHeight;
+  const archSpan = width - sideWall * 2;
+  const archRise = clamp(Math.floor(Math.min(height * 0.13, archSpan * 0.14)), 28, 96);
+  const coilTop = topWall + archRise * 0.65;
+  const coilBottom = shelfY - 18;
+
+  return {
+    sideWall,
+    topWall,
+    shelfHeight,
+    shelfY,
+    archSpan,
+    archRise,
+    coilTop,
+    coilBottom,
+  };
+}
+
+function drawBrickTexture(
+  targetCtx,
+  x,
+  y,
+  w,
+  h,
+  baseRgb,
+  rng,
+  { radius = 3, highlight = 0.14, shadow = 0.24, speckles = 10 } = {}
+) {
+  const [r, g, b] = baseRgb;
+
+  // Base ceramic firebrick fill
+  targetCtx.beginPath();
+  targetCtx.roundRect(x, y, w, h, radius);
+  targetCtx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+  targetCtx.fill();
+
+  // Subtle kiln-flash vertical shading across the brick face
+  const faceGrad = targetCtx.createLinearGradient(x, y, x, y + h);
+  faceGrad.addColorStop(0, `rgba(255, 224, 185, ${highlight})`);
+  faceGrad.addColorStop(0.52, 'rgba(0, 0, 0, 0)');
+  faceGrad.addColorStop(1, `rgba(20, 10, 6, ${shadow})`);
+  targetCtx.fillStyle = faceGrad;
+  targetCtx.fill();
+
+  // Soft scorch / ash flash patch on select bricks
+  if (rng() > 0.64) {
+    const sx = x + w * (0.2 + rng() * 0.6);
+    const sy = y + h * (0.2 + rng() * 0.6);
+    const sr = Math.max(w, h) * (0.28 + rng() * 0.34);
+    const scorch = targetCtx.createRadialGradient(sx, sy, 0, sx, sy, sr);
+    const isLightFlash = rng() > 0.55;
+    scorch.addColorStop(
+      0,
+      isLightFlash ? 'rgba(220, 152, 92, 0.14)' : 'rgba(24, 11, 7, 0.22)'
+    );
+    scorch.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    targetCtx.fillStyle = scorch;
+    targetCtx.fill();
+  }
+
+  // Fine grog speckles (cream silica & dark iron-oxide flecks)
+  for (let i = 0; i < speckles; i += 1) {
+    const px = x + 3 + rng() * Math.max(1, w - 6);
+    const py = y + 3 + rng() * Math.max(1, h - 6);
+    const pr = 0.6 + rng() * 1.15;
+    const isLight = rng() > 0.48;
+    targetCtx.fillStyle = isLight
+      ? `rgba(245, 208, 166, ${(0.08 + rng() * 0.14).toFixed(3)})`
+      : `rgba(28, 14, 9, ${(0.12 + rng() * 0.18).toFixed(3)})`;
+    targetCtx.fillRect(px, py, pr, pr);
+  }
+
+  // Occasional subtle hairline firing crack
+  if (rng() > 0.84 && w > 28 && h > 16) {
+    const cx0 = x + w * (0.18 + rng() * 0.64);
+    const cy0 = y + (rng() > 0.5 ? 2 : h - 2);
+    const dir = cy0 < y + h * 0.5 ? 1 : -1;
+    targetCtx.beginPath();
+    targetCtx.moveTo(cx0, cy0);
+    targetCtx.lineTo(cx0 + (rng() - 0.5) * 9, cy0 + dir * (h * 0.35));
+    targetCtx.lineTo(cx0 + (rng() - 0.5) * 14, cy0 + dir * (h * 0.65));
+    targetCtx.strokeStyle = 'rgba(22, 11, 7, 0.34)';
+    targetCtx.lineWidth = 0.8;
+    targetCtx.stroke();
+  }
+
+  // Crisp top/left rim bevel highlight & bottom/right edge shade
+  targetCtx.beginPath();
+  targetCtx.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, radius);
+  targetCtx.strokeStyle = 'rgba(255, 210, 165, 0.09)';
+  targetCtx.lineWidth = 1;
+  targetCtx.stroke();
+}
+
+function pickBrickRgb(palette, rng, jitter = 12) {
+  const base = palette[Math.floor(rng() * palette.length)];
+  const delta = Math.round((rng() - 0.5) * 2 * jitter);
+  return [
+    clamp(base[0] + delta, 18, 225),
+    clamp(base[1] + Math.round(delta * 0.78), 12, 185),
+    clamp(base[2] + Math.round(delta * 0.62), 8, 155),
+  ];
+}
+
+function buildKilnChamberCache() {
+  const { width, height, dpr } = viewport;
+  if (width <= 0 || height <= 0) return;
+
+  if (
+    kilnCacheWidth === width &&
+    kilnCacheHeight === height &&
+    kilnCacheDpr === dpr
+  ) {
+    return;
+  }
+
+  kilnCacheWidth = width;
+  kilnCacheHeight = height;
+  kilnCacheDpr = dpr;
+
+  kilnCache.width = Math.round(width * dpr);
+  kilnCache.height = Math.round(height * dpr);
+  kilnCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const rng = createRng(0xc1a7b1c);
+  const m = getKilnFrameMetrics(width, height);
+
+  // Back wall palette: warm insulating refractory firebricks
+  const backPalette = [
+    [104, 58, 37],
+    [118, 66, 42],
+    [92, 50, 32],
+    [126, 74, 46],
+    [84, 45, 29],
+    [112, 62, 38],
+  ];
+
+  // Outer arch / side pilaster palette: deeper soot-seasoned firebricks
+  const framePalette = [
+    [66, 36, 24],
+    [58, 31, 21],
+    [76, 42, 28],
+    [50, 27, 18],
+    [70, 39, 25],
+  ];
+
+  // 1. Mortar base for back wall
+  kilnCtx.fillStyle = '#25150f';
+  kilnCtx.fillRect(0, 0, width, height);
+
+  // 2. Running-bond ceramic firebrick back wall
+  const brickW = clamp(Math.round(width * 0.072), 54, 94);
+  const brickH = clamp(Math.round(brickW * 0.4), 22, 38);
+  const mortar = 3;
+  const rows = Math.ceil(m.shelfY / (brickH + mortar)) + 1;
+
+  for (let row = 0; row < rows; row += 1) {
+    const y = row * (brickH + mortar);
+    const stagger = row % 2 === 1 ? (brickW + mortar) * 0.5 : 0;
+    const cols = Math.ceil((width + brickW) / (brickW + mortar)) + 1;
+
+    for (let col = -1; col < cols; col += 1) {
+      const x = col * (brickW + mortar) + stagger;
+      const wJitter = (rng() - 0.5) * 4;
+      const rgb = pickBrickRgb(backPalette, rng, 11);
+      drawBrickTexture(kilnCtx, x, y, brickW + wJitter, brickH, rgb, rng, {
+        radius: 2.5,
+        highlight: 0.13,
+        shadow: 0.25,
+        speckles: 9,
+      });
+    }
+  }
+
+  // Subtle vertical soot darkening near corners & upper vault shadow
+  const backShade = kilnCtx.createRadialGradient(
+    width * 0.5,
+    height * 0.52,
+    Math.min(width, height) * 0.12,
+    width * 0.5,
+    height * 0.48,
+    Math.max(width, height) * 0.78
+  );
+  backShade.addColorStop(0, 'rgba(255, 170, 92, 0.13)');
+  backShade.addColorStop(0.55, 'rgba(28, 15, 9, 0.2)');
+  backShade.addColorStop(1, 'rgba(12, 6, 4, 0.72)');
+  kilnCtx.fillStyle = backShade;
+  kilnCtx.fillRect(0, 0, width, m.shelfY + 2);
+
+  // Faint horizontal courses of warm ash haze along lower back wall
+  const lowerWarmth = kilnCtx.createLinearGradient(0, m.shelfY - height * 0.28, 0, m.shelfY);
+  lowerWarmth.addColorStop(0, 'rgba(255, 140, 56, 0)');
+  lowerWarmth.addColorStop(1, 'rgba(255, 132, 48, 0.18)');
+  kilnCtx.fillStyle = lowerWarmth;
+  kilnCtx.fillRect(0, m.shelfY - height * 0.28, width, height * 0.28);
+
+  // 3. Vaulted interior arch cutout path (outer framing masonry sits outside)
+  const archPath = new Path2D();
+  archPath.moveTo(0, 0);
+  archPath.lineTo(width, 0);
+  archPath.lineTo(width, m.shelfY);
+  archPath.lineTo(width - m.sideWall, m.shelfY);
+  archPath.lineTo(width - m.sideWall, m.topWall + m.archRise);
+  archPath.quadraticCurveTo(
+    width * 0.5,
+    m.topWall - m.archRise * 0.58,
+    m.sideWall,
+    m.topWall + m.archRise
+  );
+  archPath.lineTo(m.sideWall, m.shelfY);
+  archPath.lineTo(0, m.shelfY);
+  archPath.closePath();
+
+  // Cast soft drop shadow from outer arch onto recessed back wall
+  kilnCtx.save();
+  kilnCtx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+  kilnCtx.shadowBlur = 28;
+  kilnCtx.fillStyle = '#180e0a';
+  kilnCtx.fill(archPath);
+  kilnCtx.restore();
+
+  // Fill framing masonry clipped to outer arch
+  kilnCtx.save();
+  kilnCtx.clip(archPath);
+  kilnCtx.fillStyle = '#180e0a';
+  kilnCtx.fillRect(0, 0, width, m.shelfY);
+
+  const fBrickW = clamp(Math.round(width * 0.06), 44, 78);
+  const fBrickH = clamp(Math.round(fBrickW * 0.44), 20, 34);
+  const fRows = Math.ceil(m.shelfY / (fBrickH + mortar)) + 1;
+  for (let row = 0; row < fRows; row += 1) {
+    const y = row * (fBrickH + mortar);
+    const stagger = row % 2 === 1 ? (fBrickW + mortar) * 0.5 : 0;
+    const fCols = Math.ceil((width + fBrickW) / (fBrickW + mortar)) + 1;
+    for (let col = -1; col < fCols; col += 1) {
+      const x = col * (fBrickW + mortar) + stagger;
+      const rgb = pickBrickRgb(framePalette, rng, 9);
+      drawBrickTexture(kilnCtx, x, y, fBrickW, fBrickH, rgb, rng, {
+        radius: 2,
+        highlight: 0.1,
+        shadow: 0.3,
+        speckles: 6,
+      });
+    }
+  }
+  kilnCtx.restore();
+
+  // 4. Wedge-shaped firebrick arch voussoirs curving over the chamber
+  const numVoussoirs = clamp(Math.round(width / 54), 11, 21);
+  const archThickness = clamp(Math.round(Math.min(width, height) * 0.052), 24, 42);
+  const p0 = { x: m.sideWall, y: m.topWall + m.archRise };
+  const p1 = { x: width * 0.5, y: m.topWall - m.archRise * 0.58 };
+  const p2 = { x: width - m.sideWall, y: m.topWall + m.archRise };
+
+  function quadPoint(t) {
+    const u = 1 - t;
+    return {
+      x: u * u * p0.x + 2 * u * t * p1.x + t * t * p2.x,
+      y: u * u * p0.y + 2 * u * t * p1.y + t * t * p2.y,
+    };
+  }
+
+  function quadNormal(t) {
+    const dx = 2 * (1 - t) * (p1.x - p0.x) + 2 * t * (p2.x - p1.x);
+    const dy = 2 * (1 - t) * (p1.y - p0.y) + 2 * t * (p2.y - p1.y);
+    const len = Math.hypot(dx, dy) || 1;
+    // Outward normal pointing upward into the arch wall
+    return { x: dy / len, y: -dx / len };
+  }
+
+  for (let i = 0; i < numVoussoirs; i += 1) {
+    const isKeystone = i === Math.floor(numVoussoirs / 2);
+    const t0 = i / numVoussoirs + 0.004;
+    const t1 = (i + 1) / numVoussoirs - 0.004;
+    const extra = isKeystone ? 7 : 0;
+
+    const a0 = quadPoint(t0);
+    const a1 = quadPoint(t1);
+    const n0 = quadNormal(t0);
+    const n1 = quadNormal(t1);
+
+    const b0 = { x: a0.x + n0.x * (archThickness + extra), y: a0.y + n0.y * (archThickness + extra) };
+    const b1 = { x: a1.x + n1.x * (archThickness + extra), y: a1.y + n1.y * (archThickness + extra) };
+
+    const rgb = pickBrickRgb(isKeystone ? [[136, 78, 48]] : backPalette, rng, 9);
+    kilnCtx.beginPath();
+    kilnCtx.moveTo(a0.x, a0.y);
+    kilnCtx.lineTo(a1.x, a1.y);
+    kilnCtx.lineTo(b1.x, b1.y);
+    kilnCtx.lineTo(b0.x, b0.y);
+    kilnCtx.closePath();
+
+    kilnCtx.fillStyle = `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+    kilnCtx.fill();
+
+    // Inner rim highlight facing the glowing kiln chamber
+    kilnCtx.beginPath();
+    kilnCtx.moveTo(a0.x, a0.y);
+    kilnCtx.lineTo(a1.x, a1.y);
+    kilnCtx.strokeStyle = 'rgba(255, 198, 132, 0.32)';
+    kilnCtx.lineWidth = 1.5;
+    kilnCtx.stroke();
+
+    kilnCtx.strokeStyle = 'rgba(20, 10, 6, 0.55)';
+    kilnCtx.lineWidth = 1.25;
+    kilnCtx.beginPath();
+    kilnCtx.moveTo(a0.x, a0.y);
+    kilnCtx.lineTo(b0.x, b0.y);
+    kilnCtx.lineTo(b1.x, b1.y);
+    kilnCtx.lineTo(a1.x, a1.y);
+    kilnCtx.stroke();
+  }
+
+  // 5. Recessed heating coil channels along left & right pilasters
+  const coilW = clamp(Math.floor(m.sideWall * 0.24), 6, 16);
+  const coilH = Math.max(40, m.coilBottom - m.coilTop);
+  for (const side of ['left', 'right']) {
+    const cx =
+      side === 'left'
+        ? m.sideWall - coilW * 0.55
+        : width - m.sideWall - coilW * 0.45;
+    kilnCtx.beginPath();
+    kilnCtx.roundRect(cx, m.coilTop, coilW, coilH, 4);
+    kilnCtx.fillStyle = '#1b0b06';
+    kilnCtx.fill();
+    kilnCtx.strokeStyle = 'rgba(255, 164, 88, 0.18)';
+    kilnCtx.lineWidth = 1;
+    kilnCtx.stroke();
+  }
+
+  // 6. Lower refractory ceramic hearth / kiln shelf slab
+  const shelfGrad = kilnCtx.createLinearGradient(0, m.shelfY, 0, height);
+  shelfGrad.addColorStop(0, '#5a3525');
+  shelfGrad.addColorStop(0.16, '#41251a');
+  shelfGrad.addColorStop(0.55, '#2b1811');
+  shelfGrad.addColorStop(1, '#190e0a');
+  kilnCtx.fillStyle = shelfGrad;
+  kilnCtx.fillRect(0, m.shelfY, width, m.shelfHeight);
+
+  // Subtle kiln shelf tile joints & beveled top edge
+  const slabBevel = kilnCtx.createLinearGradient(0, m.shelfY, 0, m.shelfY + 7);
+  slabBevel.addColorStop(0, 'rgba(255, 198, 134, 0.42)');
+  slabBevel.addColorStop(1, 'rgba(255, 198, 134, 0)');
+  kilnCtx.fillStyle = slabBevel;
+  kilnCtx.fillRect(0, m.shelfY, width, 7);
+
+  kilnCtx.strokeStyle = 'rgba(255, 214, 165, 0.18)';
+  kilnCtx.lineWidth = 1;
+  kilnCtx.beginPath();
+  kilnCtx.moveTo(0, m.shelfY + 0.5);
+  kilnCtx.lineTo(width, m.shelfY + 0.5);
+  kilnCtx.stroke();
+
+  // Hearth slab seam divisions & speckles
+  const numSlabs = clamp(Math.round(width / 210), 2, 6);
+  const slabW = width / numSlabs;
+  kilnCtx.strokeStyle = 'rgba(14, 7, 5, 0.55)';
+  kilnCtx.lineWidth = 2;
+  for (let i = 1; i < numSlabs; i += 1) {
+    const sx = Math.round(i * slabW);
+    kilnCtx.beginPath();
+    kilnCtx.moveTo(sx, m.shelfY);
+    kilnCtx.lineTo(sx, height);
+    kilnCtx.stroke();
+  }
+
+  for (let i = 0; i < Math.floor(width * 0.18); i += 1) {
+    const px = rng() * width;
+    const py = m.shelfY + 3 + rng() * (m.shelfHeight - 6);
+    kilnCtx.fillStyle =
+      rng() > 0.5 ? 'rgba(255, 212, 168, 0.08)' : 'rgba(18, 9, 6, 0.2)';
+    kilnCtx.fillRect(px, py, 1.5, 1.5);
+  }
+
+  // Soft outer rim vignette framing the entire single-screen viewport
+  const edgeVig = kilnCtx.createRadialGradient(
+    width * 0.5,
+    height * 0.5,
+    Math.min(width, height) * 0.26,
+    width * 0.5,
+    height * 0.5,
+    Math.max(width, height) * 0.75
+  );
+  edgeVig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+  edgeVig.addColorStop(1, 'rgba(10, 5, 3, 0.48)');
+  kilnCtx.fillStyle = edgeVig;
+  kilnCtx.fillRect(0, 0, width, height);
+}
+
+// Lightweight floating kiln embers / dust motes
+const EMBER_COUNT = 22;
+const embers = (() => {
+  const rng = createRng(0xe3b45f);
+  return Array.from({ length: EMBER_COUNT }, () => ({
+    x: rng(),
+    y: rng(),
+    speedY: 0.018 + rng() * 0.032,
+    swayAmp: 0.006 + rng() * 0.012,
+    swayFreq: 0.7 + rng() * 1.1,
+    phase: rng() * Math.PI * 2,
+    size: 1 + rng() * 1.8,
+    alpha: 0.22 + rng() * 0.4,
+  }));
+})();
+
 function resizeCanvas() {
   const rect = canvas.getBoundingClientRect();
   const width = Math.max(1, Math.floor(rect.width));
@@ -29,6 +456,7 @@ function resizeCanvas() {
   }
 
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  buildKilnChamberCache();
 }
 
 if (typeof ResizeObserver !== 'undefined') {
@@ -50,31 +478,41 @@ const GameState = Object.freeze({
 const STATE_CONFIG = Object.freeze({
   [GameState.TITLE]: {
     label: 'TITLE',
-    accent: '#6ee7b7',
+    accent: '#7ee7b8',
+    glowRgb: '255, 146, 56',
+    glowStrength: 0.9,
     orbitSpeed: 0.45,
     hint: 'Press Enter / Space or click to start',
   },
   [GameState.LEVEL_1]: {
     label: 'LEVEL 1',
-    accent: '#6ee7b7',
+    accent: '#7ee7b8',
+    glowRgb: '255, 138, 48',
+    glowStrength: 0.95,
     orbitSpeed: 1.25,
     hint: 'A/D or ←/→: Tilt  |  W/S or ↑/↓: Node  |  Drag node: Rotate',
   },
   [GameState.LEVEL_2]: {
     label: 'LEVEL 2',
-    accent: '#38bdf8',
+    accent: '#7dd3fc',
+    glowRgb: '255, 168, 60',
+    glowStrength: 1.15,
     orbitSpeed: -2.6,
     hint: 'A/D or ←/→: Tilt  |  W/S or ↑/↓: Node  |  Drag node: Rotate',
   },
   [GameState.WIN]: {
     label: 'WIN',
-    accent: '#facc15',
+    accent: '#fde047',
+    glowRgb: '255, 206, 92',
+    glowStrength: 1.2,
     orbitSpeed: 0.8,
     hint: 'Enter / Space / R or click to play again  |  Esc: Title',
   },
   [GameState.LOSE]: {
     label: 'LOSE',
-    accent: '#f87171',
+    accent: '#fca5a5',
+    glowRgb: '217, 75, 43',
+    glowStrength: 0.65,
     orbitSpeed: 0,
     hint: 'R: Retry  |  Enter: Level 1  |  Esc: Title',
   },
@@ -175,6 +613,7 @@ const state = {
   resets: 0,
   ticks: 0,
   stateTime: 0,
+  ambientTime: 0,
   prevAngle: 0,
   angle: 0,
   fps: 0,
@@ -792,7 +1231,18 @@ function update(dt) {
   state.prevAngle = state.angle;
   state.angle += dt * cfg.orbitSpeed;
   state.stateTime += dt;
+  state.ambientTime += dt;
   state.ticks += 1;
+
+  // Drift warm kiln embers upward gently
+  for (let i = 0; i < embers.length; i += 1) {
+    const e = embers[i];
+    e.y -= e.speedY * dt;
+    if (e.y < -0.05) {
+      e.y = 0.96;
+      e.x = (e.x + 0.37) % 1;
+    }
+  }
 
   if (isPlayableState()) {
     syncKeyboardAxes();
@@ -830,18 +1280,125 @@ function update(dt) {
 }
 
 // Drawing helpers
+function drawKilnChamber() {
+  const { width, height } = viewport;
+  const cfg = STATE_CONFIG[state.current];
+  const m = getKilnFrameMetrics(width, height);
+  const t = state.ambientTime;
+  const pulse = 0.9 + Math.sin(t * 2.1) * 0.06 + Math.sin(t * 5.3) * 0.03;
+  const strength = cfg.glowStrength * pulse;
+
+  // Draw cached high-DPI brick chamber backdrop
+  ctx.drawImage(kilnCache, 0, 0, width, height);
+
+  // Dynamic warm ambient lighting pass
+  ctx.save();
+  ctx.globalCompositeOperation = 'screen';
+
+  // Hearth bounce glow rising from kiln shelf
+  const hearthGlow = ctx.createRadialGradient(
+    width * 0.5,
+    m.shelfY + 12,
+    Math.min(width, height) * 0.04,
+    width * 0.5,
+    m.shelfY * 0.85,
+    Math.max(width, height) * 0.56
+  );
+  hearthGlow.addColorStop(0, `rgba(${cfg.glowRgb}, ${(0.24 * strength).toFixed(3)})`);
+  hearthGlow.addColorStop(0.42, `rgba(${cfg.glowRgb}, ${(0.1 * strength).toFixed(3)})`);
+  hearthGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = hearthGlow;
+  ctx.fillRect(0, 0, width, height);
+
+  // Left & right glowing recessed heating coils + wall radiance
+  const coilW = clamp(Math.floor(m.sideWall * 0.24), 6, 16);
+  const coilH = Math.max(40, m.coilBottom - m.coilTop);
+  const coilMidY = m.coilTop + coilH * 0.5;
+
+  for (const side of ['left', 'right']) {
+    const cx =
+      side === 'left'
+        ? m.sideWall - coilW * 0.55
+        : width - m.sideWall - coilW * 0.45;
+    const centerX = cx + coilW * 0.5;
+
+    // Soft side-wall radiant bloom
+    const sideBloom = ctx.createRadialGradient(
+      centerX,
+      coilMidY,
+      4,
+      centerX,
+      coilMidY,
+      Math.min(width * 0.34, 290)
+    );
+    sideBloom.addColorStop(0, `rgba(${cfg.glowRgb}, ${(0.3 * strength).toFixed(3)})`);
+    sideBloom.addColorStop(0.35, `rgba(${cfg.glowRgb}, ${(0.09 * strength).toFixed(3)})`);
+    sideBloom.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = sideBloom;
+    ctx.fillRect(0, 0, width, m.shelfY);
+
+    // Heating coil ribbon segments
+    const coilGrad = ctx.createLinearGradient(0, m.coilTop, 0, m.coilBottom);
+    coilGrad.addColorStop(0, `rgba(${cfg.glowRgb}, ${(0.22 * strength).toFixed(3)})`);
+    coilGrad.addColorStop(0.5, `rgba(255, 224, 152, ${(0.82 * Math.min(1.15, strength)).toFixed(3)})`);
+    coilGrad.addColorStop(1, `rgba(${cfg.glowRgb}, ${(0.28 * strength).toFixed(3)})`);
+
+    ctx.beginPath();
+    ctx.roundRect(cx + 1.5, m.coilTop + 4, Math.max(3, coilW - 3), Math.max(12, coilH - 8), 3);
+    ctx.fillStyle = coilGrad;
+    ctx.fill();
+
+    // Subtle horizontal louver bars across the coil vent
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.strokeStyle = 'rgba(26, 14, 10, 0.55)';
+    ctx.lineWidth = 1.5;
+    const barCount = Math.max(4, Math.floor(coilH / 22));
+    for (let b = 1; b < barCount; b += 1) {
+      const by = m.coilTop + (coilH / barCount) * b;
+      ctx.beginPath();
+      ctx.moveTo(cx, by);
+      ctx.lineTo(cx + coilW, by);
+      ctx.stroke();
+    }
+    ctx.globalCompositeOperation = 'screen';
+  }
+
+  // Rising warm ember motes inside chamber interior
+  const interiorLeft = m.sideWall + 12;
+  const interiorWidth = Math.max(40, width - (m.sideWall + 12) * 2);
+  for (let i = 0; i < embers.length; i += 1) {
+    const e = embers[i];
+    const ex =
+      interiorLeft +
+      clamp(e.x + Math.sin(t * e.swayFreq + e.phase) * e.swayAmp, 0, 1) * interiorWidth;
+    const ey = e.y * m.shelfY;
+    if (ey < m.topWall * 0.6) continue;
+
+    const fade = clamp(1 - Math.abs(e.y - 0.5) * 1.9, 0, 1);
+    const a = e.alpha * fade * Math.min(1.2, strength);
+    if (a <= 0.01) continue;
+
+    ctx.beginPath();
+    ctx.arc(ex, ey, e.size, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255, 204, 128, ${a.toFixed(3)})`;
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
 function drawButton(button, isHovered) {
   const r = 6;
   ctx.save();
   ctx.beginPath();
   ctx.roundRect(button.x, button.y, button.w, button.h, r);
-  ctx.fillStyle = isHovered ? 'rgba(255, 255, 255, 0.14)' : 'rgba(255, 255, 255, 0.05)';
+  ctx.fillStyle = isHovered ? 'rgba(54, 34, 24, 0.9)' : 'rgba(20, 12, 9, 0.72)';
   ctx.fill();
   ctx.lineWidth = isHovered ? 1.5 : 1;
-  ctx.strokeStyle = isHovered ? button.accent : 'rgba(255, 255, 255, 0.22)';
+  ctx.strokeStyle = isHovered ? button.accent : 'rgba(255, 212, 168, 0.28)';
   ctx.stroke();
 
-  ctx.fillStyle = isHovered ? '#ffffff' : button.accent;
+  ctx.fillStyle = isHovered ? '#fffaf0' : button.accent;
   ctx.font = '600 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -874,13 +1431,19 @@ function drawInclinometerNode(node, isSelected, isHovered, isDragging, accent, a
     ctx.setLineDash([]);
   }
 
+  // Warm mounting cast shadow behind dial
+  ctx.beginPath();
+  ctx.arc(cx, cy + 5, radius + 4, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(10, 5, 3, 0.45)';
+  ctx.fill();
+
   // Ceramic dial background
   ctx.beginPath();
   ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-  ctx.fillStyle = '#151922';
+  ctx.fillStyle = 'rgba(24, 16, 13, 0.9)';
   ctx.fill();
   ctx.lineWidth = isSelected ? 2 : 1.25;
-  ctx.strokeStyle = isSelected ? accent : 'rgba(255, 255, 255, 0.2)';
+  ctx.strokeStyle = isSelected ? accent : 'rgba(255, 214, 168, 0.3)';
   ctx.stroke();
 
   // Protractor tick marks along both sides (-45° to +45°)
@@ -910,10 +1473,10 @@ function drawInclinometerNode(node, isSelected, isHovered, isDragging, accent, a
   // Beam body
   ctx.beginPath();
   ctx.roundRect(-beamHalfLen, -9, beamHalfLen * 2, 18, 9);
-  ctx.fillStyle = '#1f2633';
+  ctx.fillStyle = '#2d1e18';
   ctx.fill();
   ctx.lineWidth = 1.5;
-  ctx.strokeStyle = isDragging || isSelected ? accent : 'rgba(255, 255, 255, 0.35)';
+  ctx.strokeStyle = isDragging || isSelected ? accent : 'rgba(255, 214, 168, 0.42)';
   ctx.stroke();
 
   // Spirit-level bubble (shifts with tilt angle)
@@ -973,9 +1536,8 @@ function render(alpha) {
   const minDim = Math.min(width, height);
   const radius = minDim * 0.18;
 
-  // Clear background
-  ctx.fillStyle = '#0e1014';
-  ctx.fillRect(0, 0, width, height);
+  // Single-screen kiln chamber background, ceramic brick textures & warm lighting
+  drawKilnChamber();
 
   if (isPlayableState()) {
     // Subtle horizon reference line connecting inclinometer nodes
@@ -1011,7 +1573,7 @@ function render(alpha) {
     // Control hint above action buttons
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
-    ctx.fillStyle = 'rgba(230, 233, 239, 0.52)';
+    ctx.fillStyle = 'rgba(248, 228, 204, 0.72)';
     ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
     ctx.fillText(cfg.hint, cx, Math.min(height - 76, Math.max(cy + 112, height - 88)));
   } else {
@@ -1084,7 +1646,7 @@ function render(alpha) {
   // Top-left loop diagnostics
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
-  ctx.fillStyle = 'rgba(230, 233, 239, 0.72)';
+  ctx.fillStyle = 'rgba(252, 234, 212, 0.85)';
   ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
   ctx.fillText(
     `${width}x${height} @${dpr}x  |  ${state.fps.toFixed(0)} FPS  |  ${FIXED_HZ} Hz tick #${state.ticks}  |  resets: ${state.resets}`,
@@ -1097,7 +1659,7 @@ function render(alpha) {
     const activeNode = getActiveNode();
     const deg = activeNode ? radToDeg(activeNode.angle) : 0;
     const degStr = `${deg >= 0 ? '+' : ''}${deg.toFixed(1)}°`;
-    ctx.fillStyle = 'rgba(230, 233, 239, 0.56)';
+    ctx.fillStyle = 'rgba(248, 224, 198, 0.72)';
     ctx.fillText(
       `active: ${activeNode ? activeNode.label : 'none'} (${degStr})  |  input: ${input.source}  |  axis: ${input.tiltAxis.toFixed(2)}`,
       16,
